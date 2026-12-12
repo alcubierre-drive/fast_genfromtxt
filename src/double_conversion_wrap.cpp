@@ -6,8 +6,9 @@ using double_conversion::StringToDoubleConverter;
 void* dcwrap_init( void ) {
     StringToDoubleConverter* SDC = new StringToDoubleConverter(
             StringToDoubleConverter::ALLOW_TRAILING_JUNK|
-            StringToDoubleConverter::ALLOW_LEADING_SPACES, 0.0, 0.0, "INF",
-            "NAN" );
+            StringToDoubleConverter::ALLOW_LEADING_SPACES|
+            StringToDoubleConverter::ALLOW_CASE_INSENSIBILITY, 0.0, 0.0, "inf",
+            "nan" );
     return static_cast<void*>(SDC);
 }
 

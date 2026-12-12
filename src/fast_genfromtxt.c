@@ -1,3 +1,4 @@
+#define _GNU_SOURCE // fallocate
 #include "fast_genfromtxt.h"
 #include "vector.h"
 
@@ -5,7 +6,7 @@
 #include <stdio.h>
 #include <float.h>
 #include <string.h>
-#include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <assert.h>
@@ -92,12 +93,12 @@ void fast_genfromtxt_reset_space_chars( void ) {
 static inline column_t get_column( char* restrict buffer, int64_t offset, int64_t size, char* restrict number ) {
     column_t result = {.offset=offset, .line_continues=1, .buffer_continues=1, .has_number=0};
 
-    while (isspace_custom(buffer[result.offset]) && result.offset < size)
+    while (result.offset < size && isspace_custom(buffer[result.offset]))
         result.offset++;
 
     int nnumber = 0;
     int iscomment = 0;
-    while (!isspace_custom(buffer[result.offset]) && result.offset < size) {
+    while (result.offset < size && !isspace_custom(buffer[result.offset])) {
         char tmp = buffer[result.offset++];
         number[nnumber++] = tmp;
         if (nnumber >= NNUMBER_MAX)
@@ -115,11 +116,11 @@ static inline column_t get_column( char* restrict buffer, int64_t offset, int64_
         number[nnumber++] = '\0';
 
     if (iscomment) {
-        while (buffer[result.offset] != '\n' && result.offset < size)
+        while (result.offset < size && buffer[result.offset] != '\n')
             result.offset++;
         result.line_continues = 0;
     } else {
-        while (isspace_custom(buffer[result.offset]) && result.offset < size) {
+        while (result.offset < size && isspace_custom(buffer[result.offset])) {
             if (buffer[result.offset++] == '\n') {
                 result.line_continues = 0;
                 break;
@@ -127,6 +128,8 @@ static inline column_t get_column( char* restrict buffer, int64_t offset, int64_
         }
     }
     result.buffer_continues = (result.offset < size);
+    // the end of the buffer also ends the line (no trailing newline)
+    if (!result.buffer_continues) result.line_continues = 0;
 
     return result;
 }
@@ -203,8 +206,6 @@ double* fast_genfromtxt_mmap( const char* fname, int64_t* nrow, int64_t* ncol, i
         int64_t my_ncol = 0, my_nrow = 0, my_ncol_min = INT64_MAX, my_ncol_max = INT64_MIN;
         while (col.buffer_continues) {
             col = get_column(buf, offset, count[t], num);
-            // TODO debugging printf
-            // printf( "t%i: col'%s' -> (lc%i bc%i hn%i)\n", t, num, col.line_continues, col.buffer_continues, col.has_number );
             if (col.has_number) {
                 if (col.line_continues) {
                     my_ncol++;
@@ -235,7 +236,6 @@ double* fast_genfromtxt_mmap( const char* fname, int64_t* nrow, int64_t* ncol, i
         dcwrap_free(dchandle);
         #endif
 
-        my_ncol = my_ncol_max + 1;
         if (my_ncol_min != my_ncol_max) {
             ptrvec_resize( results[t], 0 );
             if (my_nrow != 0) fprintf( stderr, "error (thr#%i): #cols=%li..%li. skipping %li rows.\n",
@@ -251,10 +251,14 @@ double* fast_genfromtxt_mmap( const char* fname, int64_t* nrow, int64_t* ncol, i
         {}
         #pragma omp single
         {
-            result = malloc(nrow_found*my_ncol* sizeof*result);
+            // size from the parsed data: rows*cols is too small if the last
+            // line lacks a newline or this thread did not find any rows
+            for (int o=0; o<nthr; ++o) result_sz += ptrvec_sz(results[o]);
+            result = malloc(result_sz * sizeof*result);
+            double* dest = result;
             for (int o=0; o<nthr; ++o) {
-                memcpy(result + result_sz, results[o], sizeof(double)*ptrvec_sz(results[o]));
-                result_sz += ptrvec_sz(results[o]);
+                memcpy(dest, results[o], sizeof(double)*ptrvec_sz(results[o]));
+                dest += ptrvec_sz(results[o]);
                 ptrvec_free(results[o]);
             }
         }
@@ -272,90 +276,22 @@ mclean:
     return result; // should be NULL on error
 }
 
-double* fast_genfromtxt_mmap_serial( const char* fname, int64_t* nrow, int64_t* ncol ) {
-    // have this here to return it on error
-    *nrow = *ncol = -1;
+static inline int fast_isnan( const double x ) {
+    const union { uint64_t bits; double f; } u = { .f = x };
+    return (u.bits & 0x7ff8000000000000ULL) == 0x7ff8000000000000ULL;
+}
 
-    int fd = open(fname, O_RDONLY);
-    char* bytes = NULL;
-    int64_t nbytes = 0;
-    double* result = NULL;
-    double* tmp = NULL;
-
-    if (fd <= 0) goto mclean;
-
-    struct stat finfo = {0};
-    fstat(fd, &finfo);
-    nbytes = finfo.st_size;
-    if ((bytes = mmap(NULL, nbytes, PROT_READ, MAP_PRIVATE, fd, 0)) == MAP_FAILED) {
-        close(fd);
-        goto mclean;
-    }
-    close(fd);
-
-    #ifdef USE_DOUBLE_CONVERSION
-    void* dchandle = dcwrap_init();
-    #endif
-    int64_t offset = 0;
-    column_t col = {.buffer_continues=1};
-    char num[NNUMBER_MAX] = {0};
-    ptrvec_reserve(tmp, nbytes/8);
-
-    int64_t my_ncol = 0, my_nrow = 0, my_ncol_min = INT64_MAX, my_ncol_max = INT64_MIN;
-    while (col.buffer_continues) {
-        col = get_column(bytes, offset, nbytes, num);
-        if (col.has_number) {
-            if (col.line_continues) {
-                my_ncol++;
-            } else {
-                my_ncol_max = MAX(my_ncol_max,my_ncol);
-                my_ncol_min = MIN(my_ncol_min,my_ncol);
-                my_ncol = 0;
-                my_nrow++;
-            }
-            #ifdef USE_DOUBLE_CONVERSION
-            double dnum = dcwrap_run( dchandle, num, sizeof num );
-            #else
-            double dnum = atof(num);
-            #endif
-            ptrvec_push(tmp, dnum);
-        } else if (my_ncol != 0) {
-            my_nrow++;
-            my_ncol--;
-            my_ncol_max = MAX(my_ncol_max,my_ncol);
-            my_ncol_min = MIN(my_ncol_min,my_ncol);
-            my_ncol = 0;
-        }
-        offset = col.offset;
-    }
-    ptrvec_shrink(tmp);
-
-    #ifdef USE_DOUBLE_CONVERSION
-    dcwrap_free(dchandle);
-    #endif
-
-    my_ncol = my_ncol_max + 1;
-    if (my_ncol_min != my_ncol_max) {
-        if (my_nrow != 0) fprintf(stderr, "error: #cols=%li..%li. skipping %li rows.\n",
-                                  my_ncol_min, my_ncol_max, my_nrow);
-        my_nrow = 0;
-    }
-    *nrow = my_nrow;
-    if (my_nrow == 0)
-        *ncol = 0;
-    else
-        *ncol = ptrvec_sz(tmp)/my_nrow;
-
-    result = malloc((*nrow) * (*ncol) * sizeof*result);
-    memcpy(result, tmp, (*nrow) * (*ncol) * sizeof*result);
-    ptrvec_free(tmp);
-mclean:
-    if (bytes != MAP_FAILED && bytes) munmap(bytes, nbytes);
-    return result; // should be NULL on error
+static inline int fast_isinf( const double x ) {
+    const union { uint64_t bits; double f; } u = { .f = x };
+    return (u.bits & 0x7fffffffffffffffULL) == 0x7ff0000000000000ULL;
 }
 
 static inline void fast_dtoa_20p12e(double x, char* out) {
-    // does not add space or NULL terminator, but makes sure 20 characters are written.
+    if (fast_isnan(x)) { memcpy(out, "                 nan", 20); return; }
+    if (x == 0.0)      { memcpy(out, "  0.000000000000e+00", 20); return; }
+    if (fast_isinf(x)) { memcpy(out, x < 0 ? "                -inf" :
+                                             "                 inf", 20); return; }
+
     char buf[32] = {0};
     char* p = buf;
 
@@ -374,6 +310,7 @@ static inline void fast_dtoa_20p12e(double x, char* out) {
         exp10--;
     }
     uint64_t digits = (uint64_t)(m * 1e12 + .5);
+    if (digits >= 10000000000000ULL) { digits /= 10; exp10++; } // m rounded up to 10
 
     *p++ = '0' + (digits / 1000000000000ULL);
     *p++ = '.';
@@ -417,61 +354,44 @@ static inline void fast_dtoa_20p12e(double x, char* out) {
 
 void fast_genfromtxt_free( double* fg_buf ) { free(fg_buf); }
 
-void fast_savetxt_buffered( const char* fname, const double* data, int64_t nrow,
+void fast_savetxt_mmap( const char* fname, const double* data, int64_t nrow,
                        int64_t ncol, const char* header, int nthr ) {
     if (nthr <= 0) nthr = omp_get_max_threads();
 
-    FILE* f = fopen(fname, "wb");
-    if (!f) return;
+    // each number takes 21 characters (including the separator), i.e., the file
+    // size and the position of each number are known in advance
+    const int64_t header_sz = header ? strlen(header)+1 : 0,
+                  row_sz = 21*ncol,
+                  nbytes = header_sz + nrow*row_sz;
 
-    int64_t* count = count_displ(nrow, nthr);
-    int64_t* displ = count + nthr;
+    int fd = open(fname, O_RDWR|O_CREAT|O_TRUNC, 0666);
+    if (fd < 0) goto error;
+    if (nbytes == 0) { close(fd); return; }
 
-    int64_t bufsz = 21 * nrow * ncol;
-    char* buf = malloc( bufsz+1 );
-    if (!buf) { free(count); fclose(f); return; }
+    // reserve the space so that a full disk is an error here instead of a
+    // SIGBUS below. not all file systems support this.
+    if (fallocate(fd, 0, 0, nbytes) && (errno != EOPNOTSUPP || ftruncate(fd, nbytes))) goto error;
+    char* bytes = mmap(NULL, nbytes, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+    if (bytes == MAP_FAILED) goto error;
+    close(fd);
 
+    if (header) {
+        memcpy(bytes, header, header_sz-1);
+        bytes[header_sz-1] = '\n';
+    }
     #pragma omp parallel for num_threads(nthr)
-    for (int t=0; t<nthr; ++t) {
-        for (int64_t i=0; i<count[t]; ++i) {
-            int64_t r = displ[t]+i;
-            char* colbuf = buf + 21*r*ncol;
-            for (int64_t c=0; c<ncol; ++c) {
-                // sprintf(colbuf, "%20.12e", data[r*ncol+c]);
-                fast_dtoa_20p12e(data[r*ncol+c], colbuf);
-                colbuf[20] = ' ';
-                colbuf += 21;
-            }
-            colbuf[-1] = '\n';
+    for (int64_t r=0; r<nrow; ++r) {
+        char* colbuf = bytes + header_sz + r*row_sz;
+        for (int64_t c=0; c<ncol; ++c, colbuf+=21) {
+            fast_dtoa_20p12e(data[r*ncol+c], colbuf);
+            colbuf[20] = (c==ncol-1) ? '\n' : ' ';
         }
     }
-    free(count);
-    if (header) {
-        fputs(header, f);
-        fputc('\n', f);
-    }
-    fwrite(buf, 21, nrow*ncol, f);
-    free(buf);
-    fclose(f);
-}
-
-void fast_savetxt_serial( const char* fname, const double* data, int64_t nrow,
-        int64_t ncol, const char* header ) {
-    FILE* f = fopen(fname, "w");
-    if (!f) return;
-
-    if (header) fprintf(f, "%s\n", header);
-
-    int64_t idx = 0;
-    for (int64_t r=0; r<nrow; ++r)
-    for (int64_t c=0; c<ncol; ++c) {
-        char str[21] = {0};
-        fast_dtoa_20p12e(data[idx++], str);
-        fputs(str, f);
-        fputc(c==(ncol-1) ? '\n' : ' ', f);
-    }
-
-    fclose(f);
+    munmap(bytes, nbytes);
+    return;
+error:
+    fprintf( stderr, "error: cannot write '%s': %s\n", fname, strerror(errno) );
+    if (fd >= 0) close(fd);
 }
 
 #ifndef SKIP_MAIN_COMPILATION
@@ -505,7 +425,7 @@ int main() {
     */
 
     tick = wtime();
-    ary = fast_genfromtxt_mmap_serial( "RAND.dat", &nrow, &ncol );
+    ary = fast_genfromtxt_mmap( "RAND.dat", &nrow, &ncol, 1 );
     free( ary );
     tock = wtime();
     printf( "ser: %.2f (%li×%li)\n", tock-tick, nrow, ncol );
