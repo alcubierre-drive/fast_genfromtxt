@@ -138,7 +138,8 @@ static inline column_t get_column( char* restrict buffer, int64_t offset, int64_
 #include "double_conversion_wrap.h"
 #endif
 
-double* fast_genfromtxt_mmap( const char* fname, int64_t* nrow, int64_t* ncol, int nthr ) {
+double* fast_genfromtxt_mmap( const char* fname, int64_t* nrow, int64_t* ncol,
+        int nthr, int copy ) {
     if (nthr <= 0) nthr = omp_get_max_threads();
 
     // have this here to return it on error
@@ -157,11 +158,35 @@ double* fast_genfromtxt_mmap( const char* fname, int64_t* nrow, int64_t* ncol, i
     struct stat finfo = {0};
     fstat(fd, &finfo);
     nbytes = finfo.st_size;
-    if ((bytes = mmap(NULL, nbytes, PROT_READ, MAP_PRIVATE, fd, 0)) == MAP_FAILED) {
+    if (!copy) {
+        if ((bytes = mmap(NULL, nbytes, PROT_READ, MAP_PRIVATE, fd, 0)) == MAP_FAILED) {
+            close(fd);
+            goto mclean;
+        }
         close(fd);
-        goto mclean;
+    } else {
+        // empty files are an error, as they are for mmap
+        if (nbytes == 0 || !(bytes = malloc(nbytes))) {
+            close(fd);
+            goto mclean;
+        }
+        char* buf = bytes;
+        ssize_t remaining = nbytes;
+        while (remaining > 0) {
+            ssize_t r = read(fd, buf, remaining);
+            if (r == -1 && errno == EINTR) continue;
+            if (r <= 0) {
+                // the file may have been truncated since the fstat
+                if (r == 0) nbytes -= remaining;
+                else nbytes = 0;
+                break;
+            }
+            remaining -= r;
+            buf += r;
+        }
+        close(fd);
+        if (nbytes == 0) goto mclean;
     }
-    close(fd);
 
     int nthr_prev = nthr;
     while (nthr > 0) {
@@ -270,7 +295,11 @@ double* fast_genfromtxt_mmap( const char* fname, int64_t* nrow, int64_t* ncol, i
     else
         *ncol = result_sz / nrow_found;
 mclean:
-    if (bytes != MAP_FAILED && bytes) munmap(bytes, nbytes);
+    if (!copy) {
+        if (bytes != MAP_FAILED && bytes) munmap(bytes, nbytes);
+    } else {
+        free(bytes);
+    }
     free(count);
     free(results);
     return result; // should be NULL on error
@@ -355,7 +384,7 @@ static inline void fast_dtoa_20p12e(double x, char* out) {
 void fast_genfromtxt_free( double* fg_buf ) { free(fg_buf); }
 
 void fast_savetxt_mmap( const char* fname, const double* data, int64_t nrow,
-                       int64_t ncol, const char* header, int nthr ) {
+        int64_t ncol, const char* header, int nthr, int copy ) {
     if (nthr <= 0) nthr = omp_get_max_threads();
 
     // each number takes 21 characters (including the separator), i.e., the file
@@ -371,9 +400,15 @@ void fast_savetxt_mmap( const char* fname, const double* data, int64_t nrow,
     // reserve the space so that a full disk is an error here instead of a
     // SIGBUS below. not all file systems support this.
     if (fallocate(fd, 0, 0, nbytes) && (errno != EOPNOTSUPP || ftruncate(fd, nbytes))) goto error;
-    char* bytes = mmap(NULL, nbytes, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
-    if (bytes == MAP_FAILED) goto error;
-    close(fd);
+    char* bytes = NULL;
+    if (!copy) {
+        bytes = mmap(NULL, nbytes, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+        if (bytes == MAP_FAILED) goto error;
+        close(fd);
+    } else {
+        bytes = malloc(nbytes);
+        if (!bytes) goto error;
+    }
 
     if (header) {
         memcpy(bytes, header, header_sz-1);
@@ -387,7 +422,26 @@ void fast_savetxt_mmap( const char* fname, const double* data, int64_t nrow,
             colbuf[20] = (c==ncol-1) ? '\n' : ' ';
         }
     }
-    munmap(bytes, nbytes);
+
+    if (!copy) {
+        munmap(bytes, nbytes);
+    } else {
+        char* buf = bytes;
+        ssize_t remaining = nbytes;
+        while (remaining > 0) {
+            ssize_t r = write(fd, buf, remaining);
+            if (r == -1 && errno == EINTR) continue;
+            if (r == -1) break;
+            remaining -= r;
+            buf += r;
+        }
+        free(bytes);
+        if (remaining > 0) goto error;
+        // some file systems report write errors only on close
+        int closed = close(fd);
+        fd = -1;
+        if (closed == -1) goto error;
+    }
     return;
 error:
     fprintf( stderr, "error: cannot write '%s': %s\n", fname, strerror(errno) );
@@ -425,13 +479,13 @@ int main() {
     */
 
     tick = wtime();
-    ary = fast_genfromtxt_mmap( "RAND.dat", &nrow, &ncol, 1 );
+    ary = fast_genfromtxt_mmap( "RAND.dat", &nrow, &ncol, 1, 0 );
     free( ary );
     tock = wtime();
     printf( "ser: %.2f (%li×%li)\n", tock-tick, nrow, ncol );
 
     tick = wtime();
-    ary = fast_genfromtxt_mmap( "RAND.dat", &nrow, &ncol, -1 );
+    ary = fast_genfromtxt_mmap( "RAND.dat", &nrow, &ncol, -1, 0 );
     free( ary );
     tock = wtime();
     printf( "map: %.2f (%li×%li)\n", tock-tick, nrow, ncol );

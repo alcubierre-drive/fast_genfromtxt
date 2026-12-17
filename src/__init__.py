@@ -871,7 +871,7 @@ _libs["fast_genfromtxt"] = load_library("fast_genfromtxt")
 
 if _libs["fast_genfromtxt"].has("fast_genfromtxt_mmap", "cdecl"):
     fast_genfromtxt_mmap = _libs["fast_genfromtxt"].get("fast_genfromtxt_mmap", "cdecl")
-    fast_genfromtxt_mmap.argtypes = [String, POINTER(c_int64), POINTER(c_int64), c_int]
+    fast_genfromtxt_mmap.argtypes = [String, POINTER(c_int64), POINTER(c_int64), c_int, c_int]
     fast_genfromtxt_mmap.restype = c_voidp
 
 if _libs["fast_genfromtxt"].has("fast_genfromtxt_free", "cdecl"):
@@ -881,7 +881,7 @@ if _libs["fast_genfromtxt"].has("fast_genfromtxt_free", "cdecl"):
 
 if _libs["fast_genfromtxt"].has("fast_savetxt_mmap", "cdecl"):
     fast_savetxt_mmap = _libs["fast_genfromtxt"].get("fast_savetxt_mmap", "cdecl")
-    fast_savetxt_mmap.argtypes = [String, c_voidp, c_int64, c_int64, String, c_int]
+    fast_savetxt_mmap.argtypes = [String, c_voidp, c_int64, c_int64, String, c_int, c_int]
     fast_savetxt_mmap.restype = None
 
 if _libs["fast_genfromtxt"].has("fast_genfromtxt_register_space_char", "cdecl"):
@@ -899,10 +899,10 @@ if _libs["fast_genfromtxt"].has("fast_genfromtxt_reset_space_chars", "cdecl"):
     fast_genfromtxt_reset_space_chars.argtypes = []
     fast_genfromtxt_reset_space_chars.restype = None
 
-def genfromtxt( fname, nthr=-1 ):
+def genfromtxt( fname, nthr=-1, copy=False ):
     nrow = c_int64(0)
     ncol = c_int64(0)
-    buf = fast_genfromtxt_mmap( fname, byref(nrow), byref(ncol), nthr )
+    buf = fast_genfromtxt_mmap( fname, byref(nrow), byref(ncol), nthr, bool(copy) )
     if not buf or nrow.value < 0:
         raise ValueError(f"cannot read '{fname}'")
     # numpy views only keep the owner of the memory alive, not the array they
@@ -911,9 +911,9 @@ def genfromtxt( fname, nthr=-1 ):
     weakref.finalize( owner, fast_genfromtxt_free, buf ).atexit = False
     return np.ctypeslib.as_array( owner ).reshape( nrow.value, ncol.value )
 
-def savetxt( fname, data, header=None, nthr=-1 ):
+def savetxt( fname, data, header=None, nthr=-1, copy=False ):
     data = np.ascontiguousarray( data, dtype=np.float64 )
-    fast_savetxt_mmap(fname, data.ctypes.data, data.shape[0], data.shape[1], header, nthr)
+    fast_savetxt_mmap(fname, data.ctypes.data, data.shape[0], data.shape[1], header, nthr, bool(copy))
 
 if __name__ == '__main__':
     shape = (12*1024, 1024)
